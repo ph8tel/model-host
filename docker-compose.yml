@@ -1,0 +1,61 @@
+version: '3.8'
+
+services:
+  qwen7b:
+    build:
+      context: ./qwen-7b
+      dockerfile: Dockerfile
+    container_name: qwen7b-inference
+    ports:
+      - "8000:8000"
+    environment:
+      - CUDA_VISIBLE_DEVICES=0
+      - VLLM_ATTENTION_BACKEND=xformers
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: amdgpu
+              count: 1
+              capabilities: [compute, graphics]
+    restart: unless-stopped
+    networks:
+      - model-network
+
+  llama8b:
+    build:
+      context: ./llama8b
+      dockerfile: Dockerfile
+    container_name: llama8b-inference
+    ports:
+      - "8001:8001"
+    environment:
+      - CUDA_VISIBLE_DEVICES=0
+      - VLLM_ATTENTION_BACKEND=xformers
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: amdgpu
+              count: 1
+              capabilities: [compute, graphics]
+    restart: unless-stopped
+    networks:
+      - model-network
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: cloudflare-tunnel
+    command: tunnel run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      - qwen7b
+      - llama8b
+    restart: unless-stopped
+    networks:
+      - model-network
+
+networks:
+  model-network:
+    driver: bridge

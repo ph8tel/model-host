@@ -13,49 +13,72 @@
 ## Project State
 
 **Current Implementation**:
-- `qwen-7b/`: Partially started (Dockerfile skeleton, empty `server.py`)
-- `llama8b/`: Not yet started (empty directory)
-- `cloudflare/config.yml`: Complete tunnel configuration template
+- `qwen-7b/`: Complete (qwenllm/qwen:cu114 base, FastAPI + vLLM server)
+- `llama8b/`: Complete mirror structure
+- `docker-compose.yml`: Fully orchestrated with GPU passthrough and Cloudflare tunnel service
+- `cloudflare/config.yml`: Template (requires tunnel credentials)
 
-**Critical TODOs** (from README):
-1. Complete Dockerfiles using vLLM base image
-2. Implement FastAPI servers with vLLM model loading in `server.py` files
-3. Create `docker-compose.yml` for orchestrating both services
-4. Build testing client
+**Remaining TODOs**:
+1. Set Cloudflare tunnel token in environment (`CLOUDFLARE_TUNNEL_TOKEN`)
+2. Build testing client for OpenAI API compatibility
+3. Performance tuning for dual-model on single 20GB GPU
 
 ## Key Development Patterns
 
+### Hardware & GPU Configuration
+- **GPU**: AMD RX 7900 (20GB VRAM) - no flash_attn support
+- **Base Image**: `qwenllm/qwen:cu114` (no flash_attn, xformers compatible)
+- **Attention Backend**: `VLLM_ATTENTION_BACKEND=xformers` (required for AMD)
+- **Memory Allocation**:
+  - Qwen 7B: 90% utilization (18GB)
+  - Llama 8B: 85% utilization (17GB) - conservative for dual-model scenario
+  - Both run on same GPU via port isolation, not parallel inference
+
 ### Docker Setup
-- **Base**: `nvidia/cuda:12.1.1-runtime-ubuntu22.04` (GPU support)
-- **Pattern**: Each model gets isolated Dockerfile in its directory (`{model-name}/Dockerfile`)
-- **Port allocation**: Qwen on 8000, Llama on 8001 (as per Cloudflare config)
+- **Base**: `qwenllm/qwen:cu114` with vLLM pre-installed
+- **Pattern**: Isolated `Dockerfile` per model in `{model-name}/` directory
+- **Port allocation**: Qwen on 8000, Llama on 8001
+- **GPU passthrough**: `docker-compose.yml` uses `amdgpu` driver with compute/graphics capabilities
 
-### FastAPI Server Structure
-- Expected location: `{model-name}/server.py`
-- Must accept HTTP requests and return inference results
-- Use vLLM's OpenAI-compatible API wrapper for drop-in compatibility
-- Listen on `0.0.0.0` with assigned port (hardcode or via environment variable)
+### vLLM + OpenAI Wrapper Architecture
+- **API Pattern**: Uses vLLM's `openai.api_server.run_server()` for drop-in OpenAI compatibility
+- **Key Parameters**:
+  - `tensor_parallel_size=1` (single GPU, no distributed inference)
+  - `dtype="float16"` for memory efficiency on 20GB VRAM
+  - `gpu_memory_utilization`: Leave headroom for KV cache and batch processing
+- **Server Script**: Minimal wrapper (`server.py`) that calls vLLM's built-in OpenAI wrapper
+- **Models**: Qwen/Qwen-7B-Instruct and meta-llama/Llama-2-8B-Instruct (auto-download on first run)
 
-### Cloudflare Integration
-- Config at `cloudflare/config.yml` uses service hostnames from docker-compose
-- Service names must match ingress rules: `qwen7b` service → `qwen.yourdomain.com`, `llama8b` service → `llama.yourdomain.com`
-- Requires tunnel credentials JSON (referenced in config but excluded from repo)
+### Docker Compose Orchestration
+- **Service names** in compose (`qwen7b`, `llama8b`) mirror Cloudflare ingress service hostnames
+- **Network**: Isolated `model-network` bridge for inter-service and tunnel communication
+- **Cloudflare tunnel**: Runs as service, requires `CLOUDFLARE_TUNNEL_TOKEN` environment variable
+- **Restart policy**: `unless-stopped` for resilience
 
 ## Development Workflows
 
 ### Local Testing Without Containers
-- For rapid iteration on `server.py`, install vLLM + dependencies locally
-- Run servers directly: `python qwen-7b/server.py` (ensure ports 8000, 8001 are free)
+1. Install dependencies: `pip install vllm fastapi uvicorn pydantic`
+2. Set attention backend: `set VLLM_ATTENTION_BACKEND=xformers` (PowerShell on Windows)
+3. Run single server: `python qwen-7b/server.py` or `python llama8b/server.py`
+4. Test endpoint: `curl -X POST http://localhost:8000/v1/completions -H "Content-Type: application/json" -d '{"model":"Qwen/Qwen-7B-Instruct","prompt":"Hello"}'`
 
-### Building and Running Containers
-- Build individual models: `docker build -t qwen7b:latest qwen-7b/`
-- Expected: Use `docker-compose up` once `docker-compose.yml` is created
-- GPU passthrough: Ensure Docker daemon has `--gpus all` capability
+### Building & Running with Docker Compose
+1. Ensure Docker has AMD GPU support: `docker run --device /dev/kfd --device /dev/dri rocm/rocm-terminal rocm-smi`
+2. Build images: `docker-compose build`
+3. Run services: `CLOUDFLARE_TUNNEL_TOKEN=<token> docker-compose up`
+4. Verify health: `curl http://localhost:8000/health` (if health endpoint exists in vLLM)
+
+### Model Download & Initialization
+- Models (Qwen-7B-Instruct, Llama-2-8B-Instruct) auto-download from HuggingFace on first inference
+- Set `HF_HOME` environment variable if using custom model cache location
+- Initial startup may take 2-3 minutes for model loading
 
 ### Debugging
-- Check Cloudflare tunnel status: `cloudflared tunnel run <tunnel-id>`
-- Verify services are responding: `curl http://localhost:8000/health` (if health endpoint exists)
-- Inspect model loading in container: Review vLLM's initialization logs
+- Container logs: `docker-compose logs qwen7b` or `docker-compose logs llama8b`
+- GPU status: `docker exec qwen7b-inference rocm-smi` (or use AMD equivalent)
+- Check RAM/VRAM: Monitor during inference; if OOM, reduce `gpu_memory_utilization` in `server.py`
+- Tunnel status: `docker-compose logs cloudflared`
 
 ## Important Conventions
 
@@ -67,7 +90,9 @@
 ## File Reference Guide
 
 - [README.md](../../README.md) — Project goals and outstanding tasks
-- [qwen-7b/Dockerfile](../../qwen-7b/Dockerfile) — GPU runtime base (incomplete)
-- [qwen-7b/server.py](../../qwen-7b/server.py) — FastAPI server (to implement)
-- [llama8b/](../../llama8b/) — Mirror structure planned for llama8b
+- [qwen-7b/Dockerfile](../../qwen-7b/Dockerfile) — qwenllm/qwen base with vLLM setup
+- [qwen-7b/server.py](../../qwen-7b/server.py) — Qwen 7B inference server with OpenAI API
+- [llama8b/Dockerfile](../../llama8b/Dockerfile) — Mirror structure for Llama 8B
+- [llama8b/server.py](../../llama8b/server.py) — Llama 8B inference server with OpenAI API
+- [docker-compose.yml](../../docker-compose.yml) — Orchestrates both services with GPU passthrough and Cloudflare tunnel
 - [cloudflare/config.yml](../../cloudflare/config.yml) — Tunnel routing rules and service references
